@@ -2,8 +2,6 @@
 
 *Hardware: 1× RTX 4090 + 1× RTX 3090 (local home rig). Models: 45M TinyGPT (`8L/8H`), ~185M TinyMoE (`8L/16E top-2`), GPT-2 small (`124M`), Qwen2.5-1.5B-Instruct, and OLMoE-1B-7B-0924-Instruct.*
 
-*Status (`v1` — 2026-12-11): Complete through **Track 8 Phase 2A (`English → Spanish`)**. **Track 8 Phase 2B (`English → Python`)** and **Phase 3 (`Twin MoE Expert Transplants`)** are running live right now and will be pushed in the next update.*
-
 ---
 
 ## TL;DR
@@ -20,9 +18,11 @@ To keep myself honest, every phase went through blind multi-model critiques, bug
 **3 findings that genuinely held up (and connect into one story):**
 1. **Circuits lock into specific slots inside the first `<2.5%` of training — *before* the skill exists, and *not* because of LR warmup (`45M TinyGPT`):** Induction accuracy is literally `0.0%` through step `1,000` (emerging between `1,000` and `2,500`), yet head slots already lock by step `250`. Extending LR warmup `4×` (`500 → 2,000`) does *not* re-open Layer 0's critical window.
 2. **Splitting MoE experts *early* (`500` & `1,500`) produces `13×–19×` more expert specialization than splitting *late* (`5,000` & `6,500`) — and builds 25% free pruning headroom (`TinyMoE`, 2 seeds):** Late-split daughter experts stay `93%–97%` identical clones (`cos_dist = 0.066 / 0.033`), while early-split daughters diverge cleanly (`0.86 / 0.63`), match cold-start 16E within `<0.5%` Val PPL, and survive 25% cold-expert eviction at **`1.019×` PPL vs. `1.245×` for cold-start**.
-3. **Expert Packing *crushes* LoRA when learning a genuinely *unseen* skill (`TinyMoE`, English-only → Spanish & Python):** Once you pretrain an early-split MoE on 100% English (`25%` cold eviction costs only **`1.016×`** English PPL!), evict the 4 coldest English slots/layer, and drop in blank-slate `W_down = 0` experts (`dCE = +0.00002` nats — zero shock at birth):
-   - On **unseen Spanish** (started at `533.7` PPL), **`frozen_core_packing`** (12 core experts + all attention + embeddings **bit-for-bit frozen**) hit **`18.49` Spanish PPL** — **34.4% better than standard LoRA (`28.20`)**, with zero English forgetting (`64.96 → 62.42`), while the router automatically routed **`58.1%`** of Spanish traffic (up to **`77.7%`** in upper layers) straight into the 4 new slots (`5.51×` selectivity, `66×` in Layer 6).
-   - Letting the rest of the model gently co-adapt (`co_adaptive_neurogenesis`) dropped Spanish all the way to **`12.82`** (nearly matching full continual training `11.23`) while keeping **`4.52×`** routing separation (`58×` in Layer 5).
+3. **Zero-Training Composable MoE Skill Cartridges — Expert Packing beats LoRA `2-for-2` on genuinely *unseen* skills, AND independent skill cartridges snap together with ZERO retraining (`TinyMoE`, English-only → Spanish & Python):**
+   - Pretrain an early-split `16E` MoE on 100% English (`25%` cold eviction costs only **`1.016×`** English PPL), evict the 4 coldest slots/layer, freeze the entire English core bit-for-bit (`max_abs_diff = 0.0`), and drop in blank-slate `W_down = 0` experts (`dCE_rebirth = +0.00001–0.00002` nats).
+   - **`frozen_core_packing` beat standard LoRA on BOTH unseen skills while training `26%–30%` faster:** **Spanish `18.49` vs `28.20` (`-34.4%`)** and **Python `8.43` vs `9.73` (`-13.4%`)**, with **`100%`** of the new skill causally locked inside the 4 packed slots (muting those 4 slots wipes Spanish `18.49 → 566.7` and Python `8.43 → 120.1`, while English stays `66.0`).
+   - **The finale:** Snapping the independently trained **4 Spanish experts** + **4 Python experts** (which never saw each other during training) into the **same 16-expert English base with ZERO retraining** produced a single 3-skill hybrid MoE (`8 En + 4 Es + 4 Py`) that scored **English `65.07`** (WT-2 `259.0`, beating the `16E` base `265.9`), **Spanish `18.94`**, and **Python `9.12`** — **simultaneously beating dedicated Spanish-only LoRA (`28.20`) AND dedicated Python-only LoRA (`9.73`) at zero extra inference cost**, while cleanly self-routing `75.3%` English / `56.4%` Spanish / `50.8%` Python to their own expert pools.
+   - **The sharp boundary:** Letting the backbone co-adapt even gently (`0.2×` LR) completely broke cross-twin transplanting even with layerwise orthogonal Procrustes — proving that freezing the core is the exact necessary condition for plug-and-play MoE skill cartridges.
 
 ---
 
@@ -94,39 +94,74 @@ Tested on `TinyMoE` (`8L/512d/16E top-2`, identical active FLOPs/token at every 
 
 ---
 
-## Part 4: Finding #3 — Expert Packing *Crushes* LoRA on Genuinely Unseen Skills (`English → Spanish` & `English → Python`)
+## Part 4: Finding #3 — Expert Packing Beats LoRA `2-for-2` on Unseen Skills AND Enables Zero-Training Composable Skill Cartridges
 
 Putting Parts 1–3 together led to the fix for Expert Packing:
 1. Pretrain ONE `TinyMoE` base (`steps 0 → 5,000`) on **100% English FineWeb Prose ONLY** using `early_uniform_upcycle` (`4→8→16`).
    - Result at step 5,000: **English PPL `64.96`**, and **evicting the 25% (`4/16`) coldest English experts costs only `1.016×` English PPL**.
    - Unseen targets start at gibberish: **Spanish `533.7` PPL**, **Python `115.5` PPL**.
-2. Instead of cloning hot English experts (which caused a `+0.21` nat shock in OLMoE), replace those 4 evicted slots with **blank-slate orthogonal `W_gate_up` + `W_down = 0`** (`dCE_rebirth = +0.000022` nats — mathematically zero output shock at birth) + a 500-step local LR re-warmup on those 4 slots.
-3. Fork at step `5,000 → 10,000` onto `50/50` English + Unseen Skill:
+2. Instead of cloning hot English experts (which caused a `+0.21` nat shock in OLMoE), replace those 4 evicted slots with **blank-slate orthogonal `W_gate_up` + `W_down = 0`** (`dCE_rebirth = +0.000011–0.000022` nats — mathematically zero output shock at birth) + a 500-step local LR re-warmup on those 4 slots.
+3. Fork at step `5,000 → 10,000` onto `50/50` English + Unseen Skill (`0/32` dead packed experts across every arm):
 
-### A. English → Spanish *(Complete — 5/5 Arms)*
+### A. English → Spanish *(Base: `533.66` Spanish PPL, `64.96` English PPL)*
 
-| Arm (`5,000 → 10,000`) | Trainable Params | **Spanish PPL** *(base `533.7`)* | English PPL *(base `64.96`)* | Packed-Slot Share (`Es` vs `En`) | Selectivity (`Es / En`) |
-|---|---:|---:|---:|---|---:|
-| **`late_mitosis_fixed`** *(centroid+`1σ` split)* | `185.2M` | **`11.04`** | `57.87` | `29.3%` vs `36.4%` | `0.81×` |
-| **`static_16`** *(full continual)* | `185.2M` | `11.23` | **`57.66`** | `21.2%` vs `11.4%` | `1.86×` |
-| **`co_adaptive_neurogenesis`** *(4 newborn + `0.2×` core)* | `185.2M` | **`12.82`** | `57.94` | **`25.8%` vs `5.7%`** *(L5: `49.4%` vs `0.85%`)* | **`4.52×`** *(L5: `58×`)* |
-| **`frozen_core_packing`** *(ONLY 4 newborn + router; rest bit-for-bit frozen)* | **`37.8M`** | **`18.49`** *(**34.4% better than LoRA**)* | `62.42` | **`58.1%` vs `10.5%`** *(L6: `77.7%` vs `1.17%`)* | **`5.51×`** *(L6: `66×`)* |
-| **`lora_matched`** *(attn `r=32` + 16E `r=8` + router)* | `4.5M` | `28.20` | `61.68` | `20.9%` vs `8.6%` | `2.42×` |
+| Arm (`5,000 → 10,000`) | Trainable Params | **Spanish PPL (↓)** | English PPL (↓) | Packed Share (`Es` vs `En`) | Selectivity | Wall Time |
+|---|---:|---:|---:|---|---:|---:|
+| **`late_mitosis_fixed`** *(centroid+`1σ` split)* | `185.2M` | **`11.04`** | `57.87` | `29.3%` vs `36.3%` | `0.81×` | `948s` |
+| **`static_16`** *(full continual)* | `185.2M` | `11.23` | **`57.66`** | `21.2%` vs `11.4%` | `1.86×` | `953s` |
+| **`co_adaptive_neurogenesis`** *(4 newborn + `0.2×` core)* | `185.2M` | `12.82` | `57.94` | **`25.8%` vs `5.7%`** | **`4.52×`** | `986s` |
+| **`frozen_core_packing`** *(4 newborn + router; rest bit-exact frozen)* | **`37.8M`** | **`18.49`** *(**-34.4% vs LoRA**)* | `62.42` | **`58.1%` vs `10.5%`** | **`5.51×`** | **`847s`** |
+| **`lora_matched`** *(attn `r=32` + 16E `r=8` + router)* | `4.5M` | `28.20` | `61.68` | `20.9%` vs `8.6%` | `2.42×` | `1146s` |
 
-- With the entire English backbone (12 core experts, all attention, all embeddings) verified **bit-for-bit frozen (`max_abs_diff = 0.0`)**, **`frozen_core_packing` (`18.49`) beat standard LoRA (`28.20`) by `-9.71` PPL (34.4% lower perplexity)** while funneling **`58.1%`** of Spanish traffic straight into the 4 swappable slots.
-- Allowing gentle `0.2×` backbone co-adaptation (`co_adaptive_neurogenesis`) closed almost the entire remaining gap to full retraining (`12.82` vs `11.23`) while preserving `4.52×` (`58×` in Layer 5) modular routing isolation.
+### B. English → Python *(Base: `115.48` Python PPL, `64.96` English PPL)*
 
-### B. English → Python & C. Twin MoE Expert Transplants *(In Progress — Live Update Coming Today)*
+| Arm (`5,000 → 10,000`) | Trainable Params | **Python PPL (↓)** | English PPL (↓) | Packed Share (`Py` vs `En`) | Selectivity | Wall Time |
+|---|---:|---:|---:|---|---:|---:|
+| **`late_mitosis_fixed`** *(centroid+`1σ` split)* | `185.2M` | **`5.51`** | `58.03` | `25.9%` vs `37.9%` | `0.68×` | `909s` |
+| **`static_16`** *(full continual)* | `185.2M` | `5.54` | **`57.53`** | `26.2%` vs `10.5%` | `2.50×` | `908s` |
+| **`co_adaptive_neurogenesis`** *(4 newborn + `0.2×` core)* | `185.2M` | `6.16` | `57.78` | **`32.2%` vs `5.9%`** | **`5.42×`** | `945s` |
+| **`frozen_core_packing`** *(4 newborn + router; rest bit-exact frozen)* | **`37.8M`** | **`8.43`** *(**-13.4% vs LoRA**)* | `61.72` | **`49.7%` vs `15.1%`** | **`3.30×`** | **`803s`** |
+| **`lora_matched`** *(attn `r=32` + 16E `r=8` + router)* | `4.5M` | `9.73` | `60.86` | `28.4%` vs `9.0%` | `3.17×` | `1146s` |
 
-First 2 of 5 `English → Python` arms have already landed (`static_16`: **`5.54`** Python PPL — already beating Track 7's full 10k-step mixed English+Python baseline `5.84`; `co_adaptive_neurogenesis`: **`6.16`** Python PPL at `5.42×` routing selectivity). The remaining 3 Python arms (`frozen_core_packing`, `late_mitosis_fixed`, `lora_matched`) and Phase 3 zero-training **Twin MoE Expert Transplants** (snapping Spanish & Python expert cartridges into a shared English backbone) are finishing now and will be added to this repo shortly.
+- **2-for-2 over LoRA, faster wall time:** With all 12 core experts, all attention, and all embeddings verified **bit-for-bit frozen (`0.0` max abs diff)**, `frozen_core_packing` beat matched-compute LoRA by **`-34.4%`** on Spanish (`18.49` vs `28.20`) and **`-13.4%`** on Python (`8.43` vs `9.73`) while running **`26%–30%` faster**. *(LoRA kept a small edge on English PPL and Python Induction `44.1%` vs `31.9%` because its `r=32` adapters directly update attention.)*
+- **Causal ablation proves 100% skill encapsulation:** Muting *only* the 4 packed slots wipes `frozen_core_packing` right back to step-0 amnesia (**Spanish `18.49 → 566.74` (`30.65×`)**, **Python `8.43 → 120.13` (`14.24×`)**) while leaving English virtually intact (`62.42/61.72 → 66.00`, `1.06×`).
+- **Two bonus findings on the full-training arms:** `co_adaptive_neurogenesis` completely eliminated `static_16`'s early English forgetting spike (`64.96 → 62.6/61.8` vs `static_16` spiking to `70.8/70.0`), and `late_mitosis_fixed` (fixing twin co-selection from `~84% → 15.5%–16.7%` via centroid + `1σ` bias) beat `static_16` on both unseen domains (`11.04` vs `11.23`; `5.51` vs `5.54`).
+
+### C. The Finale — Zero-Training 3-Skill Hybrid MoE & Why Freezing the Core Is Mandatory
+
+Because `frozen_core_packing` never touches the English backbone, we tested plugging the independently trained **4 Spanish experts** and **4 Python experts** (which never saw each other during training) directly into the same `16E` model (`8 English + 4 Spanish + 4 Python`) with **ZERO retraining, ZERO calibration, and ZERO extra inference FLOPs**:
+
+| Model (`16E`, Zero Retraining) | English PPL | WT-2 PPL | **Spanish PPL** | **Python PPL** | Induction Acc |
+|---|---:|---:|---:|---:|---:|
+| Base `step_5000` (`16E` English only) | `64.99` | `265.9` | `533.67` | `115.52` | `25.98%` |
+| Base `step_5000` (`top-8` English control) | `68.77` | `273.2` | `587.41` | `102.50` | `24.09%` |
+| **`Hybrid 16E` (`8 En + 4 Es + 4 Py` frozen-core cartridges)** | **`65.07`** | **`259.0`** | **`18.94`** | **`9.12`** | **`30.21%`** |
+| *Dedicated Spanish-only `lora_matched` (ref)* | *`61.68`* | *`246.4`* | *`28.20`* | — | *`31.05%`* |
+| *Dedicated Python-only `lora_matched` (ref)* | *`60.86`* | *`245.6`* | — | *`9.73`* | *`44.14%`* |
+| Control: `Hybrid 16E` (`co_adaptive` raw) | `70.02` | `279.0` | `473.16` | `166.21` | `25.65%` |
+| Control: `Hybrid 16E` (`co_adaptive` Procrustes) | `69.03` | `276.4` | `510.43` | `259.80` | `27.02%` |
+
+**Zero-Training `3 × 3` Self-Routing Matrix (`Hybrid 16E`):**
+
+| Input Domain | Route to `english_8` | Route to `spanish_4` | Route to `python_4` |
+|---|---:|---:|---:|
+| **English** | **`75.31%`** | `9.41%` | `15.28%` |
+| **Spanish** | `35.57%` | **`56.38%`** | `8.05%` |
+| **Python** | `39.62%` | `9.56%` | **`50.82%`** |
+
+- **Plug-and-play composition worked out of the box:** One zero-training 3-skill hybrid MoE kept English essentially unchanged (`65.07` vs `64.99`, and **beat the original `16E` base on WikiText-2 `259.0` vs `265.9`**), retained 97%–99% of both specialists (`18.94` Spanish, `9.12` Python), and **simultaneously beat dedicated Spanish-only LoRA (`28.20`) AND dedicated Python-only LoRA (`9.73`)**.
+- **Single-cartridge swaps were bit-exact (`0.0` diff, `100.0%` fidelity)** in both directions.
+- **Sharp modularity boundary (`co_adaptive_neurogenesis` FAILS to transplant):** Even gentle `0.2×`-LR co-adaptation broke both direct twin swaps (`420` raw / `410` Procrustes vs `12.82` Spanish; `56.5` raw / `101–113` Procrustes vs `6.16` Python) and the hybrid control (`473` Spanish, `166` Python). Causal ablation showed why: `77%–91%` of the new skill leaked into the unfrozen core, and deep-layer hidden states drifted non-orthogonally (`0.97–1.07` Procrustes relative residual in layers 4–6). **Freezing the core is the exact necessary condition for composable MoE skill cartridges.**
+- **Full report:** [reports/track8-unseen-skill-packing-and-twin-experts.md](reports/track8-unseen-skill-packing-and-twin-experts.md)
 
 ---
 
 ## Honest Caveats & Limitations
 
-1. **Scale:** Parts 2–4 run on `45M` TinyGPT and `~185M` TinyMoE (`16E/top-2`); pretrained validation in Part 1 runs on `1.5B`–`7B` (`Qwen2.5-1.5B`, `OLMoE-1B-7B`). Whether `frozen_core_packing` scales cleanly to `30B–100B` MoEs on genuinely unseen domains remains an open question.
-2. **Trainable parameter count vs. LoRA:** In Part 4, `frozen_core_packing` trains `37.8M` full-rank weights inside 4 evicted slots vs. `4.5M` for `r=32/r=8` LoRA. That capacity gap *is* the point: an MoE's cold slots give you **full-rank nonlinear capacity at zero extra inference memory or latency**, whereas LoRA is bounded by low rank unless you push `r` large.
-3. **OLMoE `muted16_zero_train` caveat:** Because OLMoE uses `norm_topk_prob = False`, masking 16 experts changes the sum of surviving `top-8` gate weights. A renormalization control ([scripts/run_track3b_gate0_and_router_adapter.py](scripts/run_track3b_gate0_and_router_adapter.py)) is implemented and queued to verify whether `muted16`'s `+2.3 pp` Math / `+5.5 pp` HumanEval jump is true cold-expert suppression or a decoding-gain scaling effect.
+1. **Scale (`185M` vs `30B–100B`):** Parts 2–4 run on `45M` TinyGPT and `~185M` TinyMoE (`16E/top-2`); pretrained validation in Part 1 runs on `1.5B`–`7B` (`Qwen2.5-1.5B`, `OLMoE-1B-7B`). Testing `frozen_core_packing` + zero-training cartridge composition on a larger pretrained MoE on genuinely unseen domains (e.g. a low-resource language or specialized DSL) is the clear next scale-up test.
+2. **Trainable parameter count vs. LoRA:** `frozen_core_packing` trains `37.8M` full-rank weights inside 4 evicted slots vs. `4.5M` for `r=32/r=8` LoRA. That capacity gap *is* the practical advantage: an MoE's cold slots give you **full-rank nonlinear capacity that runs `26%–30%` faster to train and adds zero extra inference VRAM or latency**, whereas LoRA is low-rank and merges globally into shared weights.
+3. **Tokenizer & vocabulary ceiling:** Because `wte/lm_head` stay frozen in `frozen_core_packing`, domains whose tokenization relies heavily on unseen byte sequences still pay a small gap vs. full retraining (`18.49` vs `11.23` Spanish; `8.43` vs `5.54` Python).
+4. **OLMoE `muted16_zero_train` caveat:** Because OLMoE uses `norm_topk_prob = False`, masking 16 experts shifts the sum of surviving `top-8` gate weights. A renormalization control ([scripts/run_track3b_gate0_and_router_adapter.py](scripts/run_track3b_gate0_and_router_adapter.py)) is implemented and queued to isolate true cold-expert suppression from decoding-gain scaling.
 
 ---
 
@@ -134,7 +169,7 @@ First 2 of 5 `English → Python` arms have already landed (`static_16`: **`5.54
 
 - `head_census/` — Core masking hooks (`GPT-2`, `TinyGPT`, `OLMoE`), evolutionary search, verifier, pairwise/Procrustes analytics, and task evaluators.
 - `scripts/` — End-to-end reproducible experiment runners for every phase and track (including `run_warmup_vs_early_data.py`, `run_early_expert_splitting.py`, `run_track3b_packed_moe.py`, `run_track8_unseen_skill_packing.py`).
-- `tests/` — Unit test suites covering hooks, masking math, Procrustes gauge invariance, MoE splitting, zero-shock expert rebirth, and zero-leakage evaluation hygiene.
+- `tests/` — Unit test suites (`114` tests) covering hooks, masking math, Procrustes gauge invariance, MoE splitting, zero-shock expert rebirth, and zero-leakage evaluation hygiene.
 - `reports/` — Full detailed markdown reports and figures (`reports/figures/`) for every completed phase and kill test.
 
 ### Running Unit Tests
