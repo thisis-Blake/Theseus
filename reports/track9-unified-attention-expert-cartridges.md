@@ -1,4 +1,4 @@
-# Unified Skill Cartridges: 4 Packed MoE Experts + 2 Sparsely Routed Attention Heads (`Track 9`, Project Theseus)
+# Unified Skill Cartridges: 4 Packed MoE Experts + 2 Router-Gated Parallel Attention Heads (`Track 9`, Project Theseus)
 
 *Date: 2026-12-11*
 *Base Checkpoint:* Reused exact Track 8 Phase 1 100% English base ([base_step_005000.pt](runs/track8-unseen-skill-packing/seed501/phase1_base/base_step_005000.pt), `8L / 8H / 16E top-2`, `d_model = 512`, `d_head = 64`, RoPE, `seed=501`) for 100% apples-to-apples parity with Track 8.
